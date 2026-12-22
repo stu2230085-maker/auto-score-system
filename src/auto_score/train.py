@@ -1,4 +1,4 @@
-"""CPU training script for PianoCRNN and DrumTCN models with threshold calibration."""
+"""CPU training script for PianoCRNN and DrumTCN models with threshold calibration and Focal Loss."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 from .features import compute_log_mel, compute_pseudo_cqt
@@ -21,6 +22,24 @@ from .synth_data import (
     synthesize_drum_sample,
     synthesize_piano_sample,
 )
+
+
+class FocalBCEWithLogitsLoss(nn.Module):
+    """Binary Focal Loss on logits for highly imbalanced onset detection."""
+
+    def __init__(self, gamma: float = 2.0, pos_weight: float = 1.0) -> None:
+        super().__init__()
+        self.gamma = gamma
+        self.pos_weight = pos_weight
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        t = targets.float()
+        pw = torch.tensor(self.pos_weight, device=logits.device, dtype=logits.dtype)
+        bce = F.binary_cross_entropy_with_logits(logits, t, pos_weight=pw, reduction="none")
+        probs = torch.sigmoid(logits)
+        pt = probs * t + (1.0 - probs) * (1.0 - t)
+        focal = ((1.0 - pt).clamp(min=1e-6) ** self.gamma) * bce
+        return focal.mean()
 
 
 def binary_f1(logits: torch.Tensor, targets: torch.Tensor, thresh: float = 0.5) -> tuple[float, float, float]:
@@ -42,7 +61,7 @@ def find_best_threshold(
 ) -> dict[str, float]:
     """Sweep probability thresholds on validation logits to maximize F1."""
     if thresholds is None:
-        thresholds = [round(t, 2) for t in np.linspace(0.35, 0.85, 11).tolist()]
+        thresholds = [round(t, 2) for t in np.linspace(0.25, 0.85, 13).tolist()]
     best = {"thresh": 0.5, "prec": 0.0, "rec": 0.0, "f1": -1.0}
     probs = torch.sigmoid(logits)
     t_flat = targets.float()
@@ -100,13 +119,15 @@ def build_drum_dataset(n_samples: int, seed: int, duration: float = 1.6) -> Tens
 
 def train_piano(
     ckpt_dir: Path,
-    n_train: int = 240,
-    n_val: int = 40,
-    epochs: int = 16,
-    batch_size: int = 12,
+    n_train: int = 320,
+    n_val: int = 48,
+    epochs: int = 18,
+    batch_size: int = 16,
     lr: float = 2.5e-3,
     onset_pos_weight: float = 6.0,
     frame_pos_weight: float = 4.0,
+    use_focal: bool = True,
+    focal_gamma: float = 1.5,
     seed: int = 42,
 ) -> dict:
     t0 = time.perf_counter()
@@ -119,8 +140,13 @@ def train_piano(
     model = PianoCRNN(n_freq=88, n_keys=88, hidden_size=128)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=2e-4)
-    bce_onset = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(onset_pos_weight))
+    onset_criterion: nn.Module = (
+        FocalBCEWithLogitsLoss(gamma=focal_gamma, pos_weight=onset_pos_weight)
+        if use_focal
+        else nn.BCEWithLogitsLoss(pos_weight=torch.tensor(onset_pos_weight))
+    )
     bce_frame = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(frame_pos_weight))
+    onset_weight = 2.2 if use_focal else 1.4
 
     best_score = -1.0
     best_state = None
@@ -133,11 +159,11 @@ def train_piano(
         for x, yo, yf, yv in train_loader:
             opt.zero_grad()
             out = model(x)
-            loss_o = bce_onset(out["onset"], yo)
+            loss_o = onset_criterion(out["onset"], yo)
             loss_f = bce_frame(out["frame"], yf)
             mask = yo > 0.5
             loss_v = ((out["velocity"] - yv) ** 2)[mask].mean() if mask.any() else torch.tensor(0.0)
-            loss = 1.4 * loss_o + loss_f + 0.5 * loss_v
+            loss = onset_weight * loss_o + loss_f + 0.5 * loss_v
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
@@ -177,7 +203,6 @@ def train_piano(
             "best_frame_thresh": best_f["thresh"],
         }
         history.append(rec)
-        # Prioritize calibrated onset F1 with frame F1 tie-break
         score = 0.7 * best_o["f1"] + 0.3 * best_f["f1"]
         if score > best_score:
             best_score = score
@@ -185,7 +210,7 @@ def train_piano(
             best_rec = rec
         print(
             f"[PianoCRNN] ep {ep:02d}/{epochs} loss={avg_loss:.4f} "
-            f"onset_F1={best_o['f1']:.4f}(@{best_o['thresh']:.2f} P={best_o['prec']:.3f}) "
+            f"onset_F1={best_o['f1']:.4f}(@{best_o['thresh']:.2f} P={best_o['prec']:.3f} R={best_o['rec']:.3f}) "
             f"frame_F1={best_f['f1']:.4f}(@{best_f['thresh']:.2f})"
         )
 
@@ -211,6 +236,8 @@ def train_piano(
         "n_train": n_train,
         "n_val": n_val,
         "epochs": epochs,
+        "use_focal": use_focal,
+        "focal_gamma": focal_gamma if use_focal else None,
         "onset_pos_weight": onset_pos_weight,
         "frame_pos_weight": frame_pos_weight,
         "elapsed_sec": round(elapsed, 2),
@@ -225,9 +252,9 @@ def train_piano(
 def train_drum(
     ckpt_dir: Path,
     n_train: int = 160,
-    n_val: int = 40,
+    n_val: int = 48,
     epochs: int = 16,
-    batch_size: int = 12,
+    batch_size: int = 16,
     lr: float = 3e-3,
     seed: int = 42,
 ) -> dict:
@@ -324,11 +351,13 @@ def train_drum(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train PianoCRNN & DrumTCN on CPU")
     parser.add_argument("--ckpt-dir", type=Path, default=Path("checkpoints"))
-    parser.add_argument("--piano-train", type=int, default=240)
+    parser.add_argument("--piano-train", type=int, default=320)
     parser.add_argument("--drum-train", type=int, default=160)
-    parser.add_argument("--n-val", type=int, default=40)
-    parser.add_argument("--epochs", type=int, default=16)
-    parser.add_argument("--batch-size", type=int, default=12)
+    parser.add_argument("--n-val", type=int, default=48)
+    parser.add_argument("--epochs", type=int, default=18)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--no-focal", action="store_true", help="Disable Focal Loss for PianoCRNN onset head")
+    parser.add_argument("--focal-gamma", type=float, default=1.5)
     args = parser.parse_args()
 
     piano_res = train_piano(
@@ -337,12 +366,14 @@ def main() -> None:
         n_val=args.n_val,
         epochs=args.epochs,
         batch_size=args.batch_size,
+        use_focal=not args.no_focal,
+        focal_gamma=args.focal_gamma,
     )
     drum_res = train_drum(
         args.ckpt_dir,
         n_train=args.drum_train,
         n_val=args.n_val,
-        epochs=args.epochs,
+        epochs=min(args.epochs, 16),
         batch_size=args.batch_size,
     )
 
