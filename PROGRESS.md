@@ -13,9 +13,9 @@
 - [x] **Milestone 4**: `DrumTCN`（108,614 params）構築・CPU学習・検証完了
 - [x] **Milestone 5**: デコード（ピークピッキング・ヒステリシス）、BPM推定、16分音符クオンタイズ、MIDI/MusicXML出力実装完了
 - [x] **Milestone 6**: `transcribe()` エンドツーエンド統合テスト完了
-- [x] **GitHub リポジトリ & PR運用**: private リポジトリ作成、PR #1・PR #3 マージ済み
+- [x] **GitHub / CI**: private リポジトリ作成、PR #1・PR #3・PR #4 マージ済み（`.github/workflows/ci.yml` はローカルのみ: OAuth `workflow` スコープ未付与のため未プッシュ）
 - [x] **MAESTRO MIDI-only 検証**: v3.0.0（55.71 MB, 1,276曲）取得＆ゼロショット評価完了（`scripts/verify_maestro.py`）
-- [ ] **GitHub Actions CI**: `.github/workflows/ci.yml` はローカル作成済み（GitHub MCP の OAuth に `workflow` スコープがないため未 push）
+- [x] **Cycle 4 (MAESTRO ファインチューニング)**: 実MIDIレンダリングデータ（180 train / 40 val, 12 ep）で `PianoCRNN` をファインチューニング完了（`scripts/finetune_maestro.py`）
 
 ## 学習・評価ログ
 ### Cycle 1 — ベースライン (2026-12-21)
@@ -33,18 +33,28 @@
 - `DrumTCN` (160/48, 16 ep): Val F1 **`0.9437`** (P=`0.9207`, R=`0.9679`, @0.60), Loss `0.0068`
 - Test: `unittest` 5/5 OK (0.646s)
 
-### MAESTRO v3.0.0 ゼロショット検証 (2026-12-22, `scripts/verify_maestro.py`)
+### MAESTRO v3.0.0 ゼロショット検証 (2026-12-22, PR #4 merged, `scripts/verify_maestro.py`)
 - Archive: 1,276 MIDI files (`train: 962, validation: 137, test: 177`), SHA256 `70470ee253295c8d2c71e6d9d4a815189e35c89624b76d22fce5a019d5dde12c`
 - Eval (10曲の冒頭4秒, 計230ノート, 合成音声レンダリング):
   - Onset: Precision **`0.7224`** / Recall `0.3882` / F1 **`0.5050`** (@0.55)
   - Frame: Precision **`0.7161`** / Recall `0.6612` / F1 **`0.6876`** (@0.55)
-  - 課題: 合成学習時の音域（C3–C6）と和音密度に対し、実曲（88鍵・高密度）で Recall が低下 → 次サイクルで MAESTRO 実MIDIレンダリング混入ファインチューニングを行う。
+  - 課題: 合成学習時の音域（C3–C6）と和音密度に対し、実曲（88鍵・高密度）で Recall が低下 → Cycle 4 で MAESTRO 実MIDIレンダリング混入ファインチューニングを実施。
+
+### Cycle 4 — MAESTRO v3.0.0 ファインチューニング (2026-12-22, branch `feat/maestro-finetune`)
+- 設定: 180 train / 40 val excerpts, 12 ep, elapsed `130.94s`, best epoch `11`
+- MAESTRO val 40件（`checkpoints/maestro_finetune_metrics.json`）:
+  - Onset: F1 `0.5832` (@0.50, P=`0.6499`, R=`0.5290`) → **`0.7626`** (@0.60, P=`0.8145`, R=`0.7169`) [`+0.1794`]
+  - Frame: F1 `0.6618` (@0.50, P=`0.7720`, R=`0.5791`) → **`0.7466`** (@0.55, P=`0.8368`, R=`0.6739`) [`+0.0848`]
+- MAESTRO 検証セット（`scripts/verify_maestro.py`, 同一10曲・計230ノート）:
+  - Onset: P=`0.7224` → **`0.7506`** / R=`0.3882` → **`0.7193`** (`+0.3311`) / F1=`0.5050` → **`0.7346`** (`+0.2296`, @0.60)
+  - Frame: P=`0.7161` → **`0.7229`** / R=`0.6612` → **`0.8052`** (`+0.1440`) / F1=`0.6876` → **`0.7618`** (`+0.0742`, @0.55)
+- Test: `unittest` 5/5 OK (`0.492s`)
 
 ## 残タスク（これから進める部分）
-1. MAESTRO 実MIDIレンダリングを学習データに混入したファインチューニング（Recall 低下解消）
-2. E-GMD MIDI-only データ検証と実音源向け拡張
-3. 実音源（`yt-dlp` / `demucs` / 実WAV）および MuseScore CLI による PDF 出力確認
-4. `.github/workflows/ci.yml` の GitHub 反映（`workflow` 権限付与 or ブラウザUIで作成）
+1. E-GMD MIDI-only データ検証と実音源向け拡張（`DrumTCN` 改善）
+2. MAESTRO ファインチューニングのさらなるスケールアップ（train 件数拡大・実音源ドメインギャップ対策）
+3. 実音源（`yt-dlp` / `demucs` / 実WAV）および MuseScore CLI による PDF 出力確認（別環境 or Colab 連携）
+4. GitHub Actions CI の有効化（OAuth に `workflow` スコープ追加後、または手動アップロード）
 
 ## 引き継ぎルール
 - 毎回この `PROGRESS.md` を最初に読み込み、最新メトリクス（Loss / F1 / テスト結果）を追記して次サイクルへ渡す。
