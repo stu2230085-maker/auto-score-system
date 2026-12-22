@@ -21,6 +21,7 @@ from auto_score.postprocess import (
     quantize_events,
 )
 from auto_score.synth_data import SR, synthesize_drum_sample, synthesize_piano_sample
+from auto_score.train import find_best_threshold
 
 
 class TestAutoScore(unittest.TestCase):
@@ -49,6 +50,13 @@ class TestAutoScore(unittest.TestCase):
         self.assertEqual(out_d.shape, (2, 50, 6))
         out_d.mean().backward()
 
+    def test_find_best_threshold(self) -> None:
+        targets = torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 1.0])
+        logits = torch.tensor([-3.0, -1.0, 1.2, 2.5, 0.1, 1.8])
+        best = find_best_threshold(logits, targets)
+        self.assertGreaterEqual(best["f1"], 0.99)
+        self.assertTrue(0.35 <= best["thresh"] <= 0.85)
+
     def test_postprocess_midi_musicxml(self) -> None:
         rng = np.random.default_rng(1)
         _, onset, frame, vel = synthesize_piano_sample(rng, duration=1.5, sr=SR, n_events=5)
@@ -76,6 +84,7 @@ class TestAutoScore(unittest.TestCase):
         mix = np.clip(0.6 * pw + 0.4 * dw, -1.0, 1.0)
         with tempfile.TemporaryDirectory() as td:
             res = transcribe(mix, output_dir=td, ckpt_dir=ckpt_dir)
+            self.assertIn("thresholds", res)
             self.assertTrue(Path(res["midi_path"]).exists())
             self.assertTrue(Path(res["musicxml_path"]).exists())
 

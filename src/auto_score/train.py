@@ -1,8 +1,9 @@
-"""CPU training script for PianoCRNN and DrumTCN models."""
+"""CPU training script for PianoCRNN and DrumTCN models with threshold calibration."""
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import time
 from pathlib import Path
@@ -32,6 +33,35 @@ def binary_f1(logits: torch.Tensor, targets: torch.Tensor, thresh: float = 0.5) 
     rec = tp / (tp + fn + 1e-8)
     f1 = 2.0 * prec * rec / (prec + rec + 1e-8)
     return prec, rec, f1
+
+
+def find_best_threshold(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    thresholds: list[float] | None = None,
+) -> dict[str, float]:
+    """Sweep probability thresholds on validation logits to maximize F1."""
+    if thresholds is None:
+        thresholds = [round(t, 2) for t in np.linspace(0.35, 0.85, 11).tolist()]
+    best = {"thresh": 0.5, "prec": 0.0, "rec": 0.0, "f1": -1.0}
+    probs = torch.sigmoid(logits)
+    t_flat = targets.float()
+    for th in thresholds:
+        preds = (probs >= th).float()
+        tp = float((preds * t_flat).sum().item())
+        fp = float((preds * (1.0 - t_flat)).sum().item())
+        fn = float(((1.0 - preds) * t_flat).sum().item())
+        prec = tp / (tp + fp + 1e-8)
+        rec = tp / (tp + fn + 1e-8)
+        f1 = 2.0 * prec * rec / (prec + rec + 1e-8)
+        if f1 > best["f1"]:
+            best = {
+                "thresh": round(float(th), 2),
+                "prec": round(prec, 4),
+                "rec": round(rec, 4),
+                "f1": round(f1, 4),
+            }
+    return best
 
 
 def build_piano_dataset(n_samples: int, seed: int, duration: float = 1.6) -> TensorDataset:
@@ -70,11 +100,13 @@ def build_drum_dataset(n_samples: int, seed: int, duration: float = 1.6) -> Tens
 
 def train_piano(
     ckpt_dir: Path,
-    n_train: int = 80,
-    n_val: int = 20,
-    epochs: int = 12,
-    batch_size: int = 8,
-    lr: float = 2e-3,
+    n_train: int = 240,
+    n_val: int = 40,
+    epochs: int = 16,
+    batch_size: int = 12,
+    lr: float = 2.5e-3,
+    onset_pos_weight: float = 6.0,
+    frame_pos_weight: float = 4.0,
     seed: int = 42,
 ) -> dict:
     t0 = time.perf_counter()
@@ -86,10 +118,15 @@ def train_piano(
 
     model = PianoCRNN(n_freq=88, n_keys=88, hidden_size=128)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    bce_onset = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(12.0))
-    bce_frame = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(6.0))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=2e-4)
+    bce_onset = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(onset_pos_weight))
+    bce_frame = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(frame_pos_weight))
 
+    best_score = -1.0
+    best_state = None
+    best_rec: dict | None = None
     history: list[dict] = []
+
     for ep in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
@@ -100,11 +137,12 @@ def train_piano(
             loss_f = bce_frame(out["frame"], yf)
             mask = yo > 0.5
             loss_v = ((out["velocity"] - yv) ** 2)[mask].mean() if mask.any() else torch.tensor(0.0)
-            loss = loss_o + loss_f + 0.5 * loss_v
+            loss = 1.4 * loss_o + loss_f + 0.5 * loss_v
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
             total_loss += float(loss.item())
+        sched.step()
 
         model.eval()
         with torch.no_grad():
@@ -115,8 +153,14 @@ def train_piano(
                 f_logits.append(out["frame"])
                 o_tgts.append(yo)
                 f_tgts.append(yf)
-            op, or_, of1 = binary_f1(torch.cat(o_logits), torch.cat(o_tgts), thresh=0.55)
-            fp, fr, ff1 = binary_f1(torch.cat(f_logits), torch.cat(f_tgts), thresh=0.5)
+            cat_o = torch.cat(o_logits)
+            cat_f = torch.cat(f_logits)
+            cat_ot = torch.cat(o_tgts)
+            cat_ft = torch.cat(f_tgts)
+            op, or_, of1 = binary_f1(cat_o, cat_ot, thresh=0.55)
+            fp, fr, ff1 = binary_f1(cat_f, cat_ft, thresh=0.5)
+            best_o = find_best_threshold(cat_o, cat_ot)
+            best_f = find_best_threshold(cat_f, cat_ft)
         avg_loss = total_loss / max(1, len(train_loader))
         rec = {
             "epoch": ep,
@@ -125,17 +169,38 @@ def train_piano(
             "val_frame_f1": round(ff1, 4),
             "val_onset_prec": round(op, 4),
             "val_onset_rec": round(or_, 4),
+            "calibrated_onset_f1": best_o["f1"],
+            "calibrated_onset_prec": best_o["prec"],
+            "calibrated_onset_rec": best_o["rec"],
+            "best_onset_thresh": best_o["thresh"],
+            "calibrated_frame_f1": best_f["f1"],
+            "best_frame_thresh": best_f["thresh"],
         }
         history.append(rec)
-        print(f"[PianoCRNN] ep {ep:02d}/{epochs} loss={avg_loss:.4f} onset_F1={of1:.4f} frame_F1={ff1:.4f}")
+        # Prioritize calibrated onset F1 with frame F1 tie-break
+        score = 0.7 * best_o["f1"] + 0.3 * best_f["f1"]
+        if score > best_score:
+            best_score = score
+            best_state = copy.deepcopy(model.state_dict())
+            best_rec = rec
+        print(
+            f"[PianoCRNN] ep {ep:02d}/{epochs} loss={avg_loss:.4f} "
+            f"onset_F1={best_o['f1']:.4f}(@{best_o['thresh']:.2f} P={best_o['prec']:.3f}) "
+            f"frame_F1={best_f['f1']:.4f}(@{best_f['thresh']:.2f})"
+        )
 
+    assert best_state is not None and best_rec is not None
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = ckpt_dir / "piano_crnn.pt"
     torch.save(
         {
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": best_state,
             "config": {"n_freq": 88, "n_keys": 88, "hidden_size": 128},
-            "metrics": history[-1],
+            "thresholds": {
+                "onset": best_rec["best_onset_thresh"],
+                "frame": best_rec["best_frame_thresh"],
+            },
+            "metrics": best_rec,
         },
         ckpt_path,
     )
@@ -146,9 +211,12 @@ def train_piano(
         "n_train": n_train,
         "n_val": n_val,
         "epochs": epochs,
+        "onset_pos_weight": onset_pos_weight,
+        "frame_pos_weight": frame_pos_weight,
         "elapsed_sec": round(elapsed, 2),
         "checkpoint": str(ckpt_path),
         "initial": history[0],
+        "best": best_rec,
         "final": history[-1],
         "history": history,
     }
@@ -156,10 +224,10 @@ def train_piano(
 
 def train_drum(
     ckpt_dir: Path,
-    n_train: int = 80,
-    n_val: int = 20,
-    epochs: int = 12,
-    batch_size: int = 8,
+    n_train: int = 160,
+    n_val: int = 40,
+    epochs: int = 16,
+    batch_size: int = 12,
     lr: float = 3e-3,
     seed: int = 42,
 ) -> dict:
@@ -172,9 +240,14 @@ def train_drum(
 
     model = DrumTCN(n_mels=128, n_classes=NUM_DRUM_CLASSES, channels=64)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    bce = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(8.0))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=2e-4)
+    bce = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(6.0))
 
+    best_f1 = -1.0
+    best_state = None
+    best_rec: dict | None = None
     history: list[dict] = []
+
     for ep in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
@@ -186,6 +259,7 @@ def train_drum(
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
             total_loss += float(loss.item())
+        sched.step()
 
         model.eval()
         with torch.no_grad():
@@ -193,7 +267,10 @@ def train_drum(
             for x, y in val_loader:
                 all_logits.append(model(x))
                 all_y.append(y)
-            prec, rec_v, f1 = binary_f1(torch.cat(all_logits), torch.cat(all_y), thresh=0.55)
+            cat_l = torch.cat(all_logits)
+            cat_y = torch.cat(all_y)
+            prec, rec_v, f1 = binary_f1(cat_l, cat_y, thresh=0.55)
+            best_d = find_best_threshold(cat_l, cat_y)
         avg_loss = total_loss / max(1, len(train_loader))
         rec = {
             "epoch": ep,
@@ -201,17 +278,30 @@ def train_drum(
             "val_f1": round(f1, 4),
             "val_prec": round(prec, 4),
             "val_rec": round(rec_v, 4),
+            "calibrated_f1": best_d["f1"],
+            "calibrated_prec": best_d["prec"],
+            "calibrated_rec": best_d["rec"],
+            "best_thresh": best_d["thresh"],
         }
         history.append(rec)
-        print(f"[DrumTCN]   ep {ep:02d}/{epochs} loss={avg_loss:.4f} val_F1={f1:.4f} (P={prec:.3f} R={rec_v:.3f})")
+        if best_d["f1"] > best_f1:
+            best_f1 = best_d["f1"]
+            best_state = copy.deepcopy(model.state_dict())
+            best_rec = rec
+        print(
+            f"[DrumTCN]   ep {ep:02d}/{epochs} loss={avg_loss:.4f} "
+            f"val_F1={best_d['f1']:.4f}(@{best_d['thresh']:.2f} P={best_d['prec']:.3f} R={best_d['rec']:.3f})"
+        )
 
+    assert best_state is not None and best_rec is not None
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = ckpt_dir / "drum_tcn.pt"
     torch.save(
         {
             "model_state_dict": model.state_dict(),
             "config": {"n_mels": 128, "n_classes": NUM_DRUM_CLASSES, "channels": 64},
-            "metrics": history[-1],
+            "thresholds": {"drum": best_rec["best_thresh"]},
+            "metrics": best_rec,
         },
         ckpt_path,
     )
@@ -225,6 +315,7 @@ def train_drum(
         "elapsed_sec": round(elapsed, 2),
         "checkpoint": str(ckpt_path),
         "initial": history[0],
+        "best": best_rec,
         "final": history[-1],
         "history": history,
     }
@@ -233,14 +324,27 @@ def train_drum(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train PianoCRNN & DrumTCN on CPU")
     parser.add_argument("--ckpt-dir", type=Path, default=Path("checkpoints"))
-    parser.add_argument("--n-train", type=int, default=80)
-    parser.add_argument("--n-val", type=int, default=20)
-    parser.add_argument("--epochs", type=int, default=12)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--piano-train", type=int, default=240)
+    parser.add_argument("--drum-train", type=int, default=160)
+    parser.add_argument("--n-val", type=int, default=40)
+    parser.add_argument("--epochs", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=12)
     args = parser.parse_args()
 
-    piano_res = train_piano(args.ckpt_dir, n_train=args.n_train, n_val=args.n_val, epochs=args.epochs, batch_size=args.batch_size)
-    drum_res = train_drum(args.ckpt_dir, n_train=args.n_train, n_val=args.n_val, epochs=args.epochs, batch_size=args.batch_size)
+    piano_res = train_piano(
+        args.ckpt_dir,
+        n_train=args.piano_train,
+        n_val=args.n_val,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+    )
+    drum_res = train_drum(
+        args.ckpt_dir,
+        n_train=args.drum_train,
+        n_val=args.n_val,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+    )
 
     summary = {"piano": piano_res, "drum": drum_res}
     metrics_path = args.ckpt_dir / "training_metrics.json"
