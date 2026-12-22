@@ -73,17 +73,25 @@ def _maybe_separate_demucs(wav_path: Path, work_dir: Path) -> dict[str, Path]:
     }
 
 
-def _load_models(ckpt_dir: Path) -> tuple[PianoCRNN, DrumTCN]:
+def _load_models(ckpt_dir: Path) -> tuple[PianoCRNN, DrumTCN, dict[str, float]]:
     piano_ckpt = torch.load(ckpt_dir / "piano_crnn.pt", map_location="cpu", weights_only=True)
     piano_model = PianoCRNN(**piano_ckpt["config"])
     piano_model.load_state_dict(piano_ckpt["model_state_dict"])
     piano_model.eval()
+    p_th = piano_ckpt.get("thresholds", {})
 
     drum_ckpt = torch.load(ckpt_dir / "drum_tcn.pt", map_location="cpu", weights_only=True)
     drum_model = DrumTCN(**drum_ckpt["config"])
     drum_model.load_state_dict(drum_ckpt["model_state_dict"])
     drum_model.eval()
-    return piano_model, drum_model
+    d_th = drum_ckpt.get("thresholds", {})
+
+    thresholds = {
+        "onset": float(p_th.get("onset", 0.55)),
+        "frame": float(p_th.get("frame", 0.45)),
+        "drum": float(d_th.get("drum", 0.55)),
+    }
+    return piano_model, drum_model, thresholds
 
 
 def transcribe(
@@ -98,7 +106,7 @@ def transcribe(
     """Run full Audio-to-MIDI-to-MusicXML transcription pipeline."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    piano_model, drum_model = _load_models(Path(ckpt_dir))
+    piano_model, drum_model, thresholds = _load_models(Path(ckpt_dir))
 
     if isinstance(input_source, np.ndarray):
         piano_wav = input_source.astype(np.float32)
@@ -125,8 +133,14 @@ def transcribe(
         d_logits = drum_model(torch.from_numpy(d_feat).unsqueeze(0))
         drum_p = torch.sigmoid(d_logits).squeeze(0).numpy()
 
-    piano_events = decode_piano_notes(onset_p, frame_p, vel_p, onset_thresh=0.55, frame_thresh=0.45)
-    drum_events = decode_drum_hits(drum_p, thresh=0.55)
+    piano_events = decode_piano_notes(
+        onset_p,
+        frame_p,
+        vel_p,
+        onset_thresh=thresholds["onset"],
+        frame_thresh=thresholds["frame"],
+    )
+    drum_events = decode_drum_hits(drum_p, thresh=thresholds["drum"])
 
     bpm = bpm_override if bpm_override is not None else estimate_bpm(piano_events + drum_events)
     if quantize:
@@ -139,6 +153,7 @@ def transcribe(
 
     return {
         "bpm": bpm,
+        "thresholds": thresholds,
         "piano_notes": len(piano_events),
         "drum_hits": len(drum_events),
         "midi_path": str(midi_path),
