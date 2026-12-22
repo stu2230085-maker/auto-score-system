@@ -21,7 +21,7 @@ from auto_score.postprocess import (
     quantize_events,
 )
 from auto_score.synth_data import SR, synthesize_drum_sample, synthesize_piano_sample
-from auto_score.train import find_best_threshold
+from auto_score.train import FocalBCEWithLogitsLoss, find_best_threshold
 
 
 class TestAutoScore(unittest.TestCase):
@@ -50,12 +50,15 @@ class TestAutoScore(unittest.TestCase):
         self.assertEqual(out_d.shape, (2, 50, 6))
         out_d.mean().backward()
 
-    def test_find_best_threshold(self) -> None:
+    def test_focal_loss_and_threshold(self) -> None:
         targets = torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 1.0])
         logits = torch.tensor([-3.0, -1.0, 1.2, 2.5, 0.1, 1.8])
+        crit = FocalBCEWithLogitsLoss(gamma=1.5, pos_weight=4.0)
+        loss = crit(logits, targets)
+        self.assertTrue(torch.isfinite(loss) and loss.item() > 0.0)
         best = find_best_threshold(logits, targets)
         self.assertGreaterEqual(best["f1"], 0.99)
-        self.assertTrue(0.35 <= best["thresh"] <= 0.85)
+        self.assertTrue(0.25 <= best["thresh"] <= 0.85)
 
     def test_postprocess_midi_musicxml(self) -> None:
         rng = np.random.default_rng(1)

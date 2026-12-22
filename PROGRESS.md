@@ -20,24 +20,28 @@
 - `DrumTCN`: 96 train / 24 val, 14 ep, 3.05s, Loss `0.4051` → `0.0088`, Val F1 `0.9245` (P=`0.8936`, R=`0.9577`)
 - Test: `unittest` 4/4 OK (0.478s)
 
-### Cycle 2 — 閾値キャリブレーション・損失調整・データ拡大 (2026-12-22, branch `feat/piano-onset-tuning`)
+### Cycle 2 — 閾値キャリブレーション・損失調整・データ拡大 (2026-12-22, PR #1 merged)
+- `PianoCRNN`: 240 train / 40 val, 16 ep, 53.49s, Loss `0.7081` → `0.1093`, Onset F1 **`0.6657`** (P=`0.6788`, R=`0.6530`, thresh=`0.50`), Frame F1 **`0.8046`** (thresh=`0.55`)
+- `DrumTCN`: 160 train / 40 val, 16 ep, 4.84s, Loss `0.3377` → `0.0052`, Val F1 **`0.9485`** (P=`0.9539`, R=`0.9431`, thresh=`0.80`)
+- Test: `unittest` 5/5 OK (0.665s)
+
+### Cycle 3 — Onset Focal Loss + データ拡大 (2026-12-22, branch `feat/piano-focal-loss`)
 - 変更内容:
-  - `train.py`: `CosineAnnealingLR` 追加、`PianoCRNN` の `onset_pos_weight` を `12.0 → 6.0`（onset重み `1.4x`）、`frame_pos_weight` を `6.0 → 4.0` に調整、`find_best_threshold()` による検証セット最適閾値探索と最良エポック保存を追加
-  - `pipeline.py`: チェックポイント内の `thresholds` を自動で読み込んで推論するよう更新
-  - `tests/test_pipeline.py`: 閾値探索とチェックポイント閾値読み込みテストを追加
+  - `train.py`: `FocalBCEWithLogitsLoss` (`gamma=1.5`, `pos_weight=6.0`, onset weight `2.2x`) と `--no-focal` / `--focal-gamma` オプションを追加、閾値探索範囲を `0.25..0.85` に拡張
+  - `tests/test_pipeline.py`: Focal Loss 単体テストを追加
 - 実測結果:
-  - `PianoCRNN`: 240 train / 40 val, 16 ep, 53.49s, Loss `0.7081` → `0.1093`
-    - Best ep16: Calibrated Onset F1 **`0.6657`** (+0.1426, P=`0.6788`, R=`0.6530`, thresh=`0.50`) / Frame F1 **`0.8046`** (+0.0252, thresh=`0.55`)
-  - `DrumTCN`: 160 train / 40 val, 16 ep, 4.84s, Loss `0.3377` → `0.0052`
-    - Best ep13: Calibrated Val F1 **`0.9485`** (+0.0240, P=`0.9539`, R=`0.9431`, thresh=`0.80`)
-  - Test: `unittest` **5/5 OK** (0.665s)
+  - `PianoCRNN`: 320 train / 48 val, 18 ep, 69.76s, Loss `0.5322` → `0.0794`
+    - Best ep18: Calibrated Onset F1 **`0.7623`** (+0.0966 vs C2 / +0.2392 vs C1, P=`0.7646`, R=`0.7600`, thresh=`0.55`) / Frame F1 **`0.8526`** (+0.0480 vs C2, thresh=`0.55`)
+  - `DrumTCN`: 160 train / 48 val, 16 ep, 4.46s, Loss `0.4180` → `0.0066`
+    - Best ep15: Calibrated Val F1 **`0.9437`** (P=`0.9207`, R=`0.9679`, thresh=`0.60`)
+  - Test: `unittest` **5/5 OK** (0.646s)
   - Checkpoints: ローカルVM保持（`piano_crnn.pt`, `drum_tcn.pt`）
 
 ## 次サイクル以降のタスク（24時間間隔で継続改善）
-1. `PianoCRNN` の更なる Onset F1 改善（Onset Focal Loss / データ数 400+ / 時間軸2倍解像度 or Conformerブロック比較）
+1. `PianoCRNN` の更なる精度向上（データ数 500+、時間解像度 10ms `hop_length=160` 検証、または Conformer ブロック比較）
 2. `scripts/download_datasets.py` を使った MAESTRO / E-GMD の MIDI-only メタデータ取得と、実MIDIレンダリングによるドメイン適応テスト
 3. 実音源（`yt-dlp` / `demucs` が利用可能な環境での統合確認）および MuseScore CLI による PDF 出力確認
-4. [x] GitHub リポジトリ作成・push（2026-12-22: `stu2230085-maker/auto-score-system` 作成済み）
+4. GitHub Actions CI ワークフロー追加（`unittest` 自動実行）
 
 ## 引き継ぎルール
 - 毎回この `PROGRESS.md` を最初に読み込み、最新メトリクス（Loss / F1 / テスト結果）を追記して次サイクルへ渡す。
